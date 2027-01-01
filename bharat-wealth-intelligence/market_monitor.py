@@ -10,7 +10,7 @@ import json
 import os
 import smtplib
 import ssl
-from datetime import datetime, timezone, date
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -18,12 +18,20 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
 
+import signal_tracker
 from stock_universe import load_universe
 
 IST = ZoneInfo("Asia/Kolkata")
-MAX_BAR_AGE_MINUTES = 25
+MAX_BAR_AGE_MINUTES = 45  # minutes since the candle CLOSED
+BAR_MINUTES = 15
+MAX_ALERTS_PER_DAY = 10
 BATCH_SIZE = 20
 STATE_FILE = Path(".bwi_state/alert_state.json")
+# NSE 2027 equity holidays: circular NSE/CMTR/78111 dated 22-Dec-2026.
+HOLIDAYS_2027 = {
+    "2027-01-26", "2027-03-10", "2027-03-22", "2027-03-26", "2027-04-14",
+    "2027-04-15", "2027-04-19", "2027-05-17", "2027-06-16", "2027-10-29",
+}
 # NSE 2026 equity holidays, cross-checked against the published exchange list.
 # Update this file from both exchanges' official calendars when the new year is published.
 HOLIDAYS_2026 = {
@@ -32,6 +40,8 @@ HOLIDAYS_2026 = {
     "2026-05-28", "2026-06-26", "2026-09-14", "2026-10-02",
     "2026-10-20", "2026-11-10", "2026-11-24", "2026-12-25",
 }
+HOLIDAYS = HOLIDAYS_2026 | HOLIDAYS_2027
+SUPPORTED_YEARS = {2026, 2027}
 EXCHANGE_SOURCES = {
     "NSE_market_timings": "https://www.nseindia.com/resources/exchange-communication-holidays",
     "NSE_market_data": "https://www.nseindia.com/market-data",
@@ -46,9 +56,9 @@ def in_regular_session(now: datetime) -> bool:
     local = now.astimezone(IST)
     if local.weekday() >= 5:
         return False
-    if local.date().isoformat() in HOLIDAYS_2026:
+    if local.date().isoformat() in HOLIDAYS:
         return False
-    if local.date().year != 2026:
+    if local.year not in SUPPORTED_YEARS:
         return False  # fail closed until the new official holiday calendar is reviewed
     minute = local.hour * 60 + local.minute
     return 9 * 60 + 15 <= minute <= 15 * 60 + 30
@@ -68,7 +78,7 @@ def get_frame(data: pd.DataFrame, ticker: str) -> pd.DataFrame:
     return data
 
 
-def evaluate(frame: pd.DataFrame, *, max_bar_age_minutes: int = MAX_BAR_AGE_MINUTES, use_latest_bar: bool = False) -> dict:
+def evaluate(frame: pd.DataFrame, *, max_bar_age_minutes: int = MAX_BAR_AGE_MINUTES) -> dict:
     needed = {"Close", "High", "Low", "Volume"}
     if frame.empty or not needed.issubset(frame.columns):
         return {"status": "NO_DATA"}
@@ -84,16 +94,18 @@ def evaluate(frame: pd.DataFrame, *, max_bar_age_minutes: int = MAX_BAR_AGE_MINU
     rsi = 100 - (100 / (1 + gain / loss.replace(0, float("nan"))))
     vol_avg = x["Volume"].rolling(20).mean().shift(1)
     vol_ratio = x["Volume"] / vol_avg.replace(0, float("nan"))
-    # Use the last completed 15-minute candle, not the still-forming candle.
-    idx = -1 if use_latest_bar else -2
-    if len(x) < 62:
+    # Use the newest COMPLETED candle; age is measured from its close.
+    now = datetime.now(timezone.utc)
+    index = x.index if x.index.tz is not None else x.index.tz_localize(IST)
+    done = [i for i, t in enumerate(index)
+            if t.to_pydatetime() + timedelta(minutes=BAR_MINUTES) <= now]
+    if not done or done[-1] < 60:
         return {"status": "INSUFFICIENT_HISTORY"}
-    stamp = x.index[idx].to_pydatetime()
-    if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=IST)
-    age = (datetime.now(timezone.utc) - stamp.astimezone(timezone.utc)).total_seconds()/60
-    if age < -2 or age > max_bar_age_minutes:
-        return {"status": "STALE", "bar_time_ist": stamp.astimezone(IST).isoformat(), "age_minutes": round(age,1)}
+    idx = done[-1]
+    stamp = index[idx].to_pydatetime()
+    age = (now - stamp - timedelta(minutes=BAR_MINUTES)).total_seconds() / 60
+    if age > max_bar_age_minutes:
+        return {"status": "STALE", "bar_time_ist": stamp.astimezone(IST).isoformat(), "age_minutes": round(age, 1)}
     crossed = close.iloc[idx] > ema20.iloc[idx] and close.iloc[idx-1] <= ema20.iloc[idx-1]
     conditions = {
         "close_crossed_above_ema20": bool(crossed),
@@ -162,6 +174,23 @@ def send_email(subject: str, body: str) -> bool:
     raise RuntimeError("Gmail email submission failed using both supported transports: " + " | ".join(failures))
 
 
+def hourly_summary(rows: list[dict], now: datetime) -> str:
+    """Stocks passing now, plus near misses (3 of 4 conditions)."""
+    def line(r):
+        missing = [k for k, ok in r["conditions"].items() if not ok]
+        tail = f" | missing: {', '.join(missing)}" if missing else ""
+        return f"{r['symbol']} ₹{r['last_close']} | RSI {r['rsi14']} | volume {r['volume_ratio']}x{tail}"
+    fresh = [r for r in rows if r.get("status") == "FRESH"]
+    passed = [r for r in fresh if r["watch_condition"]]
+    near = sorted((r for r in fresh if sum(r["conditions"].values()) == 3),
+                  key=lambda r: r.get("volume_ratio") or 0, reverse=True)[:10]
+    return "\n".join([
+        f"Hourly scan {now:%d-%b-%Y %H:%M IST}: {len(fresh)} of {len(rows)} stocks had fresh data.",
+        "", f"PASSING ALL 4 ({len(passed)}):", *([line(r) for r in passed] or ["None"]),
+        "", "POSSIBILITIES - 3 of 4, not signals:", *([line(r) for r in near] or ["None"]),
+        "", "Research only, not buy/sell advice. Unofficial Yahoo prices; verify before acting."])
+
+
 def main() -> None:
     now = datetime.now(IST)
     if not in_regular_session(now):
@@ -193,6 +222,11 @@ def main() -> None:
             # One email per symbol per trading day; no repetitive 15-minute spam.
             if state.get(key) != today:
                 alerts.append(row)
+    sent_today = sum(v == today for k, v in state.items() if not k.startswith("_"))
+    # Strongest volume first, capped per day.
+    alerts.sort(key=lambda r: r.get("volume_ratio") or 0, reverse=True)
+    alerts = alerts[:max(0, MAX_ALERTS_PER_DAY - sent_today)]
+    signal_tracker.record(alerts)
     fresh = sum(r["status"]=="FRESH" for r in rows)
     stale = sum(r["status"]=="STALE" for r in rows)
     errors = sum(r["status"] in {"BATCH_ERROR","NO_DATA"} for r in rows)
@@ -236,6 +270,18 @@ def main() -> None:
         if sent:
             for row in alerts:
                 state[row["symbol"]] = today
+    # Silence must never hide a broken feed: warn once a day.
+    # Skipped before 10:00, when too few candles of the day have closed.
+    if now.hour >= 10 and fresh < len(rows) / 2 and state.get("_warned") != today:
+        if send_email("BWI WARNING: price data problem",
+                      f"{now:%d-%b-%Y %H:%M IST}: only {fresh} of {len(rows)} stocks had fresh data "
+                      f"(stale {stale}, errors {errors}). No signal can be relied on."):
+            state["_warned"] = today
+    # One summary per clock hour, from 10:00.
+    hour_key = f"{today} {now.hour}"
+    if now.hour >= 10 and state.get("_hourly") != hour_key:
+        if send_email(f"BWI hourly scan {now:%H:%M}", hourly_summary(rows, now)):
+            state["_hourly"] = hour_key
     write_state(state)
 
 

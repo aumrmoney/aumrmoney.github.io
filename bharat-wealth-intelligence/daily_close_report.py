@@ -6,7 +6,8 @@ from zoneinfo import ZoneInfo
 
 import yfinance as yf
 
-from market_monitor import IST, HOLIDAYS_2026, evaluate, get_frame, send_email
+from market_monitor import IST, HOLIDAYS, SUPPORTED_YEARS, evaluate, get_frame, send_email
+import signal_tracker
 from stock_universe import load_universe
 
 BATCH_SIZE = 20
@@ -15,7 +16,7 @@ MAX_CLOSE_BAR_AGE_MINUTES = 180
 
 def main() -> None:
     now = datetime.now(IST)
-    if now.year != 2026 or now.weekday() >= 5 or now.date().isoformat() in HOLIDAYS_2026:
+    if now.year not in SUPPORTED_YEARS or now.weekday() >= 5 or now.date().isoformat() in HOLIDAYS:
         print({"status": "CLOSED_OR_UNSUPPORTED_CALENDAR", "checked_at_ist": now.isoformat()})
         return
 
@@ -34,7 +35,6 @@ def main() -> None:
                 result = evaluate(
                     get_frame(data, item["yahoo_ticker"]),
                     max_bar_age_minutes=MAX_CLOSE_BAR_AGE_MINUTES,
-                    use_latest_bar=True,
                 )
                 # A closing report must never silently use a previous day's candle.
                 candle = result.get("bar_time_ist", "")
@@ -48,6 +48,8 @@ def main() -> None:
     stale = sum(r.get("status") in {"STALE", "STALE_OR_NOT_TODAY"} for r in rows)
     errors = sum(r.get("status") in {"BATCH_ERROR", "NO_DATA", "INSUFFICIENT_HISTORY"} for r in rows)
     qualified = [r for r in fresh if r.get("watch_condition")]
+    signal_tracker.follow_up({r["symbol"]: r["last_close"] for r in fresh}, now.date().isoformat())
+    signal_tracker.record(qualified)
     lines = [
         "BHARAT WEALTH INTELLIGENCE — DAILY MARKET-CLOSE RESEARCH REPORT",
         f"Report generated: {now.strftime('%d-%b-%Y %H:%M:%S IST')}",
