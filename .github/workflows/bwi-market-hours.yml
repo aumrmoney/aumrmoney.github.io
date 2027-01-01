@@ -11,12 +11,12 @@ on:
   schedule:
     # GitHub cron uses UTC. These times cover 09:15–15:30 IST, Monday–Friday.
     - cron: "45 3 * * 1-5"
-    - cron: "*/15 4-9 * * 1-5"
+    - cron: "2,17,32,47 4-9 * * 1-5"
     - cron: "0 10 * * 1-5"
     - cron: "40 10 * * 1-5"
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: bwi-market-hours-monitor
@@ -86,3 +86,15 @@ jobs:
           BWI_GMAIL_APP_PASSWORD: ${{ secrets.BWI_GMAIL_APP_PASSWORD }}
           BWI_ALERT_TO: ${{ secrets.BWI_ALERT_TO }}
         run: python daily_close_report.py
+
+      - name: Save signal tracker
+        if: ${{ always() }}
+        run: |
+          f=bharat-wealth-intelligence/signal_tracker.csv
+          [ -f "$f" ] || exit 0
+          git config user.name "bwi-bot"
+          git config user.email "bwi-bot@users.noreply.github.com"
+          git add "$f"
+          git diff --cached --quiet && exit 0
+          git commit -m "Update signal tracker"
+          git pull --rebase && git push
